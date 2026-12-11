@@ -313,7 +313,7 @@
 
     <div class="toast" id="toast" role="status"></div>
 
-    <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+    
     <script>
       "use strict";
       /* ================= 基础工具 ================= */
@@ -696,8 +696,8 @@
       function publishState() {
         state.rev += 1;
         state.ts = Date.now();
-        if (mode === "online" && client && connected) {
-          client.publish(tState(), JSON.stringify(state), { retain: true, qos: 1 });
+        if (mode === "online") {
+          postRoom({ kind: "state", state: state });
         }
         refresh();
       }
@@ -714,8 +714,8 @@
       }
       function sendMsg(obj) {
         obj.from = myId;
-        if (mode === "online" && client && connected) {
-          client.publish(tMsg(), JSON.stringify(obj), { qos: 1 });
+        if (mode === "online") {
+          postRoom({ kind: "msg", msg: obj });
         }
       }
       function receiveMsg(raw) {
@@ -756,88 +756,95 @@
         requestAnimationFrame(draw);
       }
 
-      function connectRoom(code, asCreator) {
-        if (typeof mqtt === "undefined") {
-          toast("实时连接组件没加载成功，请检查网络后刷新页面");
-          return;
+      /* ================= 同步通道:HTTPS 轮询(同源 Netlify 函数) ================= */
+      var pollTimer = null;
+      var lastMsgSeq = 0;
+      var claimedOnce = false;
+      function apiUrl() {
+        var host = window.location.hostname || "";
+        var base = host.indexOf("netlify.app") > -1 ? "" : "https://bespoke-klepon-238797.netlify.app";
+        return base + "/.netlify/functions/room";
+      }
+      function applyDoc(doc) {
+        if (!doc) return;
+        if (doc.presence) {
+          presence = doc.presence;
+          for (var pid in presence) {
+            if (pid !== myId) lastOpponentSeen = Math.max(lastOpponentSeen, presence[pid].ts || 0);
+          }
         }
+        if (doc.state) receiveState(JSON.stringify(doc.state));
+        if (Array.isArray(doc.msgs)) {
+          for (var i = 0; i < doc.msgs.length; i++) {
+            var m = doc.msgs[i];
+            if (m.seq > lastMsgSeq) {
+              lastMsgSeq = m.seq;
+              receiveMsg(JSON.stringify(m));
+            }
+          }
+        }
+        refreshPresenceOnly();
+      }
+      function postRoom(payload) {
+        if (!roomCode) return;
+        payload.room = roomCode;
+        fetch(apiUrl(), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        }).then(function (r) { return r.json(); }).then(function (doc) {
+          if (mode === "online") applyDoc(doc);
+        }).catch(function () {});
+      }
+      function pollOnce(asCreator) {
+        fetch(apiUrl() + "?room=" + encodeURIComponent(roomCode), { cache: "no-store" })
+          .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.json(); })
+          .then(function (doc) {
+            if (mode !== "online") return;
+            if (!connected) {
+              connected = true;
+              setConn("on", "已连接 · 实时同步中");
+            }
+            applyDoc(doc);
+            if (!claimedOnce) {
+              claimedOnce = true;
+              setTimeout(function () { claimRole(asCreator); }, 600);
+            }
+          })
+          .catch(function () {
+            if (mode !== "online") return;
+            connected = false;
+            setConn("busy", "重新连接中…");
+          });
+      }
+      function stopPolling() {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      }
+      function connectRoom(code, asCreator) {
         roomCode = code;
         mode = "online";
         state = emptyState();
         presence = {};
         myRole = null;
-        var brokers = ["wss://mqtt.eclipseprojects.io:443/mqtt", "wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
-        var brokerIdx = 0;
-        var opened = false;
-
-        function tryConnect() {
-          setConn("busy", "连接中…");
-          client = mqtt.connect(brokers[brokerIdx], {
-            clientId: "lubao_" + myId,
-            clean: true,
-            reconnectPeriod: 3000,
-            connectTimeout: 8000,
-            will: { topic: tPresence(), payload: "", retain: true, qos: 1 }
-          });
-          client.on("connect", function () {
-            opened = true;
-            connected = true;
-            setConn("on", "已连接 · 实时同步中");
-            client.subscribe([tState(), tMsg(), tPresenceAll()], { qos: 1 }, function () {
-              /* 稍等收集在场信息后认领角色 */
-              setTimeout(function () { claimRole(asCreator); }, 900);
-            });
-          });
-          client.on("message", function (topic, payload) {
-            var text = payload.toString();
-            if (topic === tState()) receiveState(text);
-            else if (topic === tMsg()) receiveMsg(text);
-            else if (topic.indexOf("/presence/") > -1) {
-              var pid = topic.split("/").pop();
-              if (!text) { delete presence[pid]; refresh(); return; }
-              try {
-                var p = JSON.parse(text);
-                presence[pid] = { role: p.role, ts: p.ts || Date.now() };
-                if (pid !== myId) lastOpponentSeen = Date.now();
-              } catch (e) { /* 忽略坏消息 */ }
-              refresh();
-            }
-          });
-          client.on("reconnect", function () { setConn("busy", "重新连接中…"); });
-          client.on("close", function () {
-            connected = false;
-            if (opened) setConn("off", "连接断开，正在重连…");
-            else if (brokerIdx < brokers.length - 1) {
-              brokerIdx++;
-              try { client.end(true); } catch (e) {}
-              tryConnect();
-            }
-          });
-          client.on("error", function () {
-            if (!opened && brokerIdx < brokers.length - 1) {
-              brokerIdx++;
-              try { client.end(true); } catch (e) {}
-              tryConnect();
-            }
-          });
-        }
-        tryConnect();
-
-        /* 心跳:保持在场信息新鲜 */
+        connected = false;
+        claimedOnce = false;
+        lastMsgSeq = 0;
+        setConn("busy", "连接中…");
+        stopPolling();
+        pollOnce(asCreator);
+        pollTimer = setInterval(function () { pollOnce(asCreator); }, 900);
         if (!window.__hbTimer) {
           window.__hbTimer = setInterval(function () {
-            if (mode === "online" && client && connected && myRole) publishPresence();
-            /* 对方在场状态过期时刷新界面 */
+            if (mode === "online" && connected && myRole) publishPresence();
             refreshPresenceOnly();
-          }, 8000);
+          }, 5000);
         }
-
         enterGameUI();
       }
 
       function publishPresence() {
-        if (!client || !connected || !myRole) return;
-        client.publish(tPresence(), JSON.stringify({ role: myRole, ts: Date.now() }), { retain: true, qos: 1 });
+        if (!connected || !myRole) return;
+        postRoom({ kind: "presence", id: myId, role: myRole, ts: Date.now() });
       }
       var lastPresenceUiState = "";
       function refreshPresenceOnly() {
@@ -871,13 +878,12 @@
       }
 
       function leaveRoom() {
-        if (client) {
-          try {
-            client.publish(tPresence(), "", { retain: true, qos: 1 });
-            client.end();
-          } catch (e) {}
-          client = null;
-        }
+        stopPolling();
+        try {
+          var leaveBody = JSON.stringify({ room: roomCode, kind: "leave", id: myId });
+          if (navigator.sendBeacon) navigator.sendBeacon(apiUrl(), new Blob([leaveBody], { type: "application/json" }));
+          else postRoom({ kind: "leave", id: myId });
+        } catch (e) {}
         connected = false;
         mode = "lobby";
         myRole = null;
