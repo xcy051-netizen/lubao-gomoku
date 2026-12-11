@@ -766,7 +766,7 @@
         state = emptyState();
         presence = {};
         myRole = null;
-        var brokers = ["wss://broker.emqx.io:8084/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
+        var brokers = ["wss://mqtt.eclipseprojects.io:443/mqtt", "wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
         var brokerIdx = 0;
         var opened = false;
 
@@ -807,6 +807,11 @@
           client.on("close", function () {
             connected = false;
             if (opened) setConn("off", "连接断开，正在重连…");
+            else if (brokerIdx < brokers.length - 1) {
+              brokerIdx++;
+              try { client.end(true); } catch (e) {}
+              tryConnect();
+            }
           });
           client.on("error", function () {
             if (!opened && brokerIdx < brokers.length - 1) {
